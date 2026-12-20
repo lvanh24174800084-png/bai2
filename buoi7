@@ -1,0 +1,1202 @@
+# ===== BÀI 7 — IMAGE SEGMENTATION VỚI CAMVID (bản MỘT Ô CODE cho Google Colab) =====
+# Cách dùng: Runtime -> Change runtime type -> T4 GPU. Dán TOÀN BỘ file này vào 1 ô Code rồi bấm chạy.
+# Chạy ~10-20 phút. Kết quả: /content/camvid_results/<mã_chạy>/ và file .zip tự tải về.
+
+
+# # BÀI 7 — THỰC HÀNH PHÂN ĐOẠN ẢNH (IMAGE SEGMENTATION) VỚI PYTORCH
+# **Semantic Segmentation · CamVid (cảnh đường phố) · Mini U-Net · Cross-Entropy + Soft Dice**
+#
+# Notebook này là phần **Bài tập (mục 9)** của Bài 7: dùng một bộ dữ liệu phân đoạn ngữ nghĩa *khác* Oxford-IIIT Pet — ở đây là **CamVid** — và xây dựng lại toàn bộ quy trình. Các con số, hình minh họa và khái niệm bám sát slide *"Bài 7. Phân đoạn ảnh"* (ảnh 96 × 128, 11 lớp, mã 11 = bỏ qua, Mini U-Net, loss kết hợp 0,5 CE + 0,5 Soft Dice, IoU/Dice/mIoU/Pixel Accuracy).
+#
+# **Mục tiêu**
+# 1. Hiểu dữ liệu phân đoạn: ảnh RGB + mặt nạ (mask) lưu **mã lớp** tại từng pixel, mã `11` = bỏ qua.
+# 2. Xây Mini U-Net, hiểu vai trò của **skip connection**.
+# 3. Cài đặt **Cross-Entropy**, **Soft Dice loss** và các độ đo **Pixel Accuracy, IoU, Dice, mIoU** từ confusion matrix.
+# 4. Chạy 4 thí nghiệm so sánh (augmentation, loss, skip connection) và **phân tích lỗi** — đặc biệt các lớp nhỏ như *người đi bộ*, *người đi xe đạp*.
+#
+# **Quy trình:** cấu hình → tải dữ liệu / EDA → mô hình → loss & metrics → engine huấn luyện → bốn thí nghiệm → chọn mô hình trên validation → phân tích lỗi → test cuối → suy luận & lưu kết quả.
+
+
+# ## 0. Cách chạy trên Google Colab
+# 1. Mở notebook trong Colab: **File → Upload notebook** (hoặc tải file `.ipynb` lên Google Drive rồi mở bằng Colab).
+# 2. Bật GPU: **Runtime → Change runtime type → Hardware accelerator: T4 GPU → Save**.
+# 3. Chạy lần lượt từng ô (**Shift + Enter**) hoặc **Runtime → Run all**. Tổng thời gian khoảng **5–15 phút** trên GPU T4 (dữ liệu nhỏ: 367 ảnh train).
+# 4. Dữ liệu CamVid được tải tự động từ GitHub (~180 MB) vào `/content`, **không cần tài khoản Kaggle**. Kết quả được lưu ở `/content/camvid_results/<mã_lần_chạy>/` và nén thành file `.zip` ở ô cuối.
+#
+# > ⚠️ Dữ liệu và kết quả trong `/content` sẽ **mất khi runtime bị ngắt**. Hãy tải file `.zip` về máy (ô 8.3 làm sẵn việc này) hoặc bật tuỳ chọn lưu vào Google Drive.
+
+
+# ## 1. Thiết lập môi trường và cấu hình (`01_config`)
+# Mọi siêu tham số nằm ở một chỗ để dễ thay đổi và tái lập. Kích thước ảnh **96 × 128** (cao × rộng) giống slide: sau 3 lần pooling lưới còn **12 × 16**.
+
+import os
+import random
+import time
+import json
+import math
+import shutil
+import subprocess
+from pathlib import Path
+from datetime import datetime, timezone
+from dataclasses import dataclass, asdict
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.patches import Patch
+from PIL import Image
+from IPython.display import display
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.data import Dataset, DataLoader
+
+# ---------- Thiết bị ----------
+if torch.cuda.is_available():
+    DEVICE = torch.device('cuda:0')
+else:
+    DEVICE = torch.device('cpu')
+    print('⚠️ Không thấy GPU. Hãy bật: Runtime → Change runtime type → T4 GPU (CPU vẫn chạy nhưng rất chậm).')
+USE_AMP = DEVICE.type == 'cuda'        # mixed precision (fp16) chỉ dùng trên GPU
+
+# ---------- Siêu tham số ----------
+SEED = 42
+IMAGE_H, IMAGE_W = 96, 128             # cao x rộng (ảnh gốc CamVid: 360 x 480)
+BATCH_SIZE = 16
+NUM_WORKERS = 0                        # dữ liệu đã nằm trong RAM nên không cần worker
+NUM_EPOCHS = 30
+LEARNING_RATE = 1e-3
+WEIGHT_DECAY = 1e-4
+BASE_CHANNELS = 16                     # c = 16 -> kênh 16/32/64/128 như slide
+NUM_CLASSES = 11
+IGNORE_INDEX = 11                      # mã 11 = chưa gán nhãn: bỏ qua khi tính loss và đánh giá
+CLASS_NAMES = ['Sky', 'Building', 'Pole', 'Road', 'Pavement', 'Tree',
+               'SignSymbol', 'Fence', 'Car', 'Pedestrian', 'Bicyclist']
+PEDESTRIAN, BICYCLIST = 9, 10
+MEAN, STD = 0.5, 0.5                   # chuẩn hóa ảnh về [-1, 1]
+
+RUN_ID = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
+OUTPUT_DIR = Path('/content/camvid_results') / RUN_ID
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+torch.backends.cudnn.benchmark = True  # nhanh hơn khi kích thước đầu vào cố định
+
+
+def seed_everything(seed: int) -> None:
+    """Thiết lập seed cho Python, NumPy và PyTorch."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+seed_everything(SEED)
+config = dict(seed=SEED, image_hw=[IMAGE_H, IMAGE_W], batch_size=BATCH_SIZE, epochs=NUM_EPOCHS,
+              lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, base_channels=BASE_CHANNELS,
+              num_classes=NUM_CLASSES, ignore_index=IGNORE_INDEX, class_names=CLASS_NAMES,
+              torch_version=str(torch.__version__), amp=USE_AMP, run_id=RUN_ID,
+              gpu=torch.cuda.get_device_name(DEVICE) if USE_AMP else 'cpu',
+              checkpoint_rule='min validation CE', selection_rule='max validation mIoU at checkpoint')
+(OUTPUT_DIR / 'config.json').write_text(json.dumps(config, indent=2), encoding='utf-8')
+print('PyTorch:', torch.__version__)
+print('Thiết bị:', config['gpu'])
+print('Thư mục kết quả:', OUTPUT_DIR)
+
+
+# ## 2. Dữ liệu và EDA (`02_data`)
+# ### 2.1. Bộ dữ liệu CamVid
+# **CamVid** (Cambridge-driving Labeled Video Database) gồm ảnh chụp từ xe đang chạy trên đường phố. Ta dùng phiên bản 11 lớp của SegNet-Tutorial với cách chia sẵn **367 ảnh train / 101 ảnh validation / 233 ảnh test**; ảnh gốc 360 × 480, mặt nạ là ảnh xám trong đó **giá trị pixel chính là mã lớp**.
+#
+# | Mã | Lớp | Ý nghĩa | | Mã | Lớp | Ý nghĩa |
+# |---|---|---|---|---|---|---|
+# | 0 | Sky | Bầu trời | | 6 | SignSymbol | Biển báo |
+# | 1 | Building | Tòa nhà | | 7 | Fence | Hàng rào |
+# | 2 | Pole | Cột (đèn, điện) | | 8 | Car | Ô tô / xe |
+# | 3 | Road | Mặt đường | | 9 | Pedestrian | Người đi bộ |
+# | 4 | Pavement | Vỉa hè | | 10 | Bicyclist | Người đi xe đạp |
+# | 5 | Tree | Cây | | **11** | **Unlabelled** | **Chưa gán nhãn → bỏ qua** |
+#
+# Dùng nhãn `val` để chọn mô hình/checkpoint; **chỉ đụng vào `test` một lần ở cuối**.
+
+REPO_URL = 'https://github.com/alexgkendall/SegNet-Tutorial.git'
+REPO_DIR = Path('/content/SegNet-Tutorial')
+CAMVID_DIR = REPO_DIR / 'CamVid'
+
+if not CAMVID_DIR.exists():
+    print('Đang tải CamVid từ GitHub (~180 MB, khoảng 30–90 giây)...')
+    subprocess.run(['git', 'clone', '--depth', '1', REPO_URL, str(REPO_DIR)], check=True)
+
+EXPECTED = {'train': 367, 'val': 101, 'test': 233}
+rows = []
+for split, n_expected in EXPECTED.items():
+    n_img = len(list((CAMVID_DIR / split).glob('*.png')))
+    n_ann = len(list((CAMVID_DIR / f'{split}annot').glob('*.png')))
+    assert n_img == n_ann == n_expected, f'{split}: {n_img} ảnh, {n_ann} nhãn (dự kiến {n_expected})'
+    rows.append({'split': split, 'images': n_img, 'masks': n_ann})
+display(pd.DataFrame(rows))
+
+
+# **Hướng dẫn đọc kết quả.** Phải thấy đúng 367 / 101 / 233 ảnh, mỗi ảnh có một mặt nạ cùng tên. Nếu lệnh `git clone` lỗi, kiểm tra kết nối mạng của runtime rồi chạy lại ô này.
+
+
+# ### 2.2. Đọc dữ liệu, đổi kích thước và nạp vào RAM
+# Ảnh và mặt nạ phải **khớp từng pixel** (slide 3). Vì vậy hai loại dữ liệu được đổi kích thước bằng hai phép nội suy khác nhau:
+# - **Ảnh RGB:** nội suy song tuyến (bilinear) — trung bình màu lân cận là hợp lý.
+# - **Mặt nạ:** nội suy **láng giềng gần nhất (nearest)** — giữ nguyên *mã lớp*. Mã lớp là nhãn rời rạc, không phải số đo liên tục.
+#
+# Cả 701 ảnh sau khi thu nhỏ chỉ chiếm vài chục MB nên được giữ trong RAM để huấn luyện nhanh.
+
+def load_split(split: str) -> dict:
+    """Đọc toàn bộ ảnh + mặt nạ của một split, resize về 96x128 và trả về tensor uint8."""
+    img_dir, ann_dir = CAMVID_DIR / split, CAMVID_DIR / f'{split}annot'
+    names = sorted(p.name for p in img_dir.glob('*.png'))
+    images = np.zeros((len(names), IMAGE_H, IMAGE_W, 3), dtype=np.uint8)
+    masks = np.zeros((len(names), IMAGE_H, IMAGE_W), dtype=np.uint8)
+    for i, name in enumerate(names):
+        img = Image.open(img_dir / name).convert('RGB')
+        ann = Image.open(ann_dir / name)
+        assert img.size == ann.size, f'Ảnh và nhãn lệch kích thước: {name}'
+        images[i] = np.asarray(img.resize((IMAGE_W, IMAGE_H), Image.BILINEAR))
+        masks[i] = np.asarray(ann.resize((IMAGE_W, IMAGE_H), Image.NEAREST))
+    assert masks.max() <= IGNORE_INDEX, 'Mặt nạ có mã lớp ngoài 0..11'
+    return dict(names=names,
+                images=torch.from_numpy(images).permute(0, 3, 1, 2).contiguous(),   # [N,3,H,W] uint8
+                masks=torch.from_numpy(masks))                                     # [N,H,W]   uint8
+
+
+t0 = time.perf_counter()
+train_data, val_data, test_data = load_split('train'), load_split('val'), load_split('test')
+print(f'Đã nạp dữ liệu trong {time.perf_counter() - t0:.1f}s')
+for split, d in [('train', train_data), ('val', val_data), ('test', test_data)]:
+    print(f'{split:5s} images {tuple(d["images"].shape)} | masks {tuple(d["masks"].shape)} | '
+          f'mã lớp xuất hiện: {sorted(torch.unique(d["masks"]).tolist())}')
+
+
+# **Hướng dẫn đọc kết quả.** Tensor ảnh có dạng `[N, 3, 96, 128]`, mặt nạ `[N, 96, 128]` (không có chiều kênh). Tập mã lớp phải là `0…11`.
+#
+# **Vì sao mặt nạ phải dùng nearest?** Ô dưới đây tái hiện ví dụ trong slide: nếu lấy trung bình mã lớp 0 (Sky) và 8 (Car), ta được mã **4 = Pavement** dù vị trí đó không phải vỉa hè.
+
+# Ví dụ số học trong slide 3
+mixed = np.mean([0, 8])
+print(f'Trung bình mã lớp 0 ({CLASS_NAMES[0]}) và 8 ({CLASS_NAMES[8]}) = {mixed:.0f}  ->  lớp "{CLASS_NAMES[int(mixed)]}"  (vô nghĩa!)')
+
+# Trên một mặt nạ thật: so sánh nearest và bilinear khi thu nhỏ 360x480 -> 96x128
+sample_name = train_data['names'][0]
+raw_mask = Image.open(CAMVID_DIR / 'trainannot' / sample_name)
+near = np.asarray(raw_mask.resize((IMAGE_W, IMAGE_H), Image.NEAREST))
+bili = np.asarray(raw_mask.resize((IMAGE_W, IMAGE_H), Image.BILINEAR))
+changed = (near != bili).mean()
+print(f'Ảnh {sample_name}: bilinear làm đổi mã lớp của {changed:.1%} số pixel so với nearest '
+      f'(đa số nằm ở biên vật thể -> sinh ra nhãn "ma").')
+
+
+# ### 2.3. Dataset tùy chỉnh và augmentation đồng bộ
+# `CamVidDataset` trả về `(ảnh, mặt nạ, chỉ số mẫu)`. Khi `augment=True`:
+# - **Lật ngang** ảnh *và* mặt nạ cùng lúc (xác suất 0,5) — nếu chỉ lật ảnh, nhãn sẽ lệch khỏi vật thể;
+# - **Đổi độ sáng/tương phản** chỉ áp dụng cho **ảnh** — mặt nạ là mã lớp, không được đổi giá trị.
+#
+# Mặt nạ xuất ra kiểu `long` (yêu cầu của `cross_entropy`).
+
+class CamVidDataset(Dataset):
+    """Dataset phân đoạn ngữ nghĩa trên dữ liệu đã nạp sẵn vào RAM."""
+    def __init__(self, data: dict, augment: bool = False):
+        self.images, self.masks, self.names = data['images'], data['masks'], data['names']
+        self.augment = augment
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    def __getitem__(self, index: int):
+        image = self.images[index].float() / 255.0          # [3,H,W] trong [0,1]
+        mask = self.masks[index].long()                      # [H,W]
+        if self.augment:
+            if random.random() < 0.5:                        # lật ngang ĐỒNG BỘ ảnh + mặt nạ
+                image = torch.flip(image, dims=[2])
+                mask = torch.flip(mask, dims=[1])
+            brightness = random.uniform(0.8, 1.2)            # chỉ biến đổi màu trên ảnh
+            contrast = random.uniform(0.8, 1.2)
+            mean = image.mean()
+            image = (((image - mean) * contrast + mean) * brightness).clamp(0.0, 1.0)
+        image = (image - MEAN) / STD
+        return image, mask, index
+
+
+def make_loader(dataset: Dataset, shuffle: bool = False, seed: int = SEED) -> DataLoader:
+    """DataLoader có generator cố định để tái lập kết quả."""
+    return DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=shuffle, num_workers=NUM_WORKERS,
+                      pin_memory=USE_AMP, generator=torch.Generator().manual_seed(seed))
+
+
+train_ds = CamVidDataset(train_data, augment=False)
+train_aug_ds = CamVidDataset(train_data, augment=True)
+val_ds = CamVidDataset(val_data, augment=False)
+test_ds = CamVidDataset(test_data, augment=False)
+print(len(train_ds), len(val_ds), len(test_ds))
+
+
+# ### 2.4. Quan sát ảnh, ground truth, overlay và augmentation
+# Màu trên mặt nạ chỉ để **hiển thị**, không phải đầu vào của mô hình. Bảng màu được chọn để **người đi bộ = đỏ**, **xe = xanh lam** như trong slide.
+
+PALETTE = np.array([
+    [0.60, 0.80, 0.95],   # 0  Sky        xanh trời nhạt
+    [0.55, 0.35, 0.25],   # 1  Building   nâu
+    [0.95, 0.85, 0.20],   # 2  Pole       vàng
+    [0.45, 0.45, 0.45],   # 3  Road       xám
+    [0.85, 0.55, 0.80],   # 4  Pavement   hồng tím
+    [0.20, 0.60, 0.25],   # 5  Tree       xanh lá
+    [1.00, 0.55, 0.00],   # 6  SignSymbol cam
+    [0.55, 0.50, 0.85],   # 7  Fence      tím nhạt
+    [0.10, 0.25, 0.90],   # 8  Car        xanh lam
+    [0.90, 0.10, 0.10],   # 9  Pedestrian đỏ
+    [0.00, 0.75, 0.75],   # 10 Bicyclist  ngọc
+    [0.00, 0.00, 0.00],   # 11 Ignore     đen
+])
+MASK_CMAP = ListedColormap(PALETTE)
+MASK_NORM = BoundaryNorm(np.arange(-0.5, 12.5), MASK_CMAP.N)
+LEGEND = [Patch(color=PALETTE[i], label=name) for i, name in enumerate(CLASS_NAMES + ['Ignore'])]
+
+
+def denormalize(image: torch.Tensor) -> np.ndarray:
+    """Đưa tensor ảnh về RGB [0,1] để hiển thị."""
+    x = image.detach().cpu().permute(1, 2, 0).numpy()
+    return np.clip(x * STD + MEAN, 0, 1)
+
+
+def mask_array(mask: torch.Tensor) -> np.ndarray:
+    return mask.detach().cpu().numpy().astype(np.int64)
+
+
+def plot_mask(ax, mask: torch.Tensor, title: str) -> None:
+    ax.imshow(mask_array(mask), cmap=MASK_CMAP, norm=MASK_NORM, interpolation='nearest')
+    ax.set_title(title, fontsize=10)
+    ax.axis('off')
+
+
+def finish_figure(fig, filename: str) -> None:
+    """Lưu hình vào thư mục kết quả và hiển thị."""
+    fig.savefig(OUTPUT_DIR / filename, dpi=150, bbox_inches='tight')
+    plt.show()
+    plt.close(fig)
+
+
+seed_everything(SEED)
+fig, axes = plt.subplots(4, 5, figsize=(15, 9))
+for row, idx in enumerate(np.random.default_rng(SEED).choice(len(train_ds), 4, replace=False)):
+    x, y, sid = train_ds[int(idx)]
+    xa, ya, _ = train_aug_ds[int(idx)]
+    rgb = denormalize(x)
+    axes[row, 0].imshow(rgb); axes[row, 0].set_title(f'Ảnh #{sid}'); axes[row, 0].axis('off')
+    plot_mask(axes[row, 1], y, 'Mặt nạ thật')
+    axes[row, 2].imshow(0.6 * rgb + 0.4 * PALETTE[mask_array(y)])
+    axes[row, 2].set_title('Nhãn chồng lên ảnh'); axes[row, 2].axis('off')
+    axes[row, 3].imshow(denormalize(xa)); axes[row, 3].set_title('Ảnh sau augmentation'); axes[row, 3].axis('off')
+    plot_mask(axes[row, 4], ya, 'Mặt nạ sau augmentation')
+fig.legend(handles=LEGEND, loc='lower center', ncol=6)
+fig.tight_layout(rect=[0, 0.05, 1, 1])
+finish_figure(fig, '01_data_examples.png')
+
+images, masks, ids = next(iter(make_loader(train_aug_ds)))
+print('Ảnh :', tuple(images.shape), images.dtype, '| Mặt nạ:', tuple(masks.shape), masks.dtype)
+print('Mã lớp trong batch:', torch.unique(masks).tolist())
+assert images.shape[1:] == (3, IMAGE_H, IMAGE_W) and masks.shape[1:] == (IMAGE_H, IMAGE_W)
+assert masks.dtype == torch.long
+assert set(torch.unique(masks).tolist()) <= set(range(NUM_CLASSES)) | {IGNORE_INDEX}
+
+
+# **Hướng dẫn đọc kết quả.**
+# - Cột "Nhãn chồng lên ảnh": vùng màu phải **trùng khít** với vật thể (đường xám, xe xanh lam, người đỏ…). Lệch nghĩa là ảnh và nhãn bị ghép sai.
+# - Hai cột augmentation: khi ảnh bị lật thì mặt nạ cũng bị lật; chạy lại ô để thấy các biến thể khác nhau (có khi không lật).
+# - Vùng **đen** là pixel `Ignore` (mã 11) — không tính vào loss và độ đo.
+# - Kích thước phải là `[B,3,96,128]` và `[B,96,128]`, mặt nạ kiểu `int64`.
+
+
+# ### 2.5. Mất cân bằng pixel (pixel-level class imbalance)
+# Trong ảnh đường phố, đường, tòa nhà, cây chiếm gần hết pixel còn người đi bộ chỉ vài phần trăm. Điều này giải thích vì sao **Pixel Accuracy có thể cao mà mIoU vẫn thấp** (slide 7).
+
+def count_pixels(data: dict) -> np.ndarray:
+    """Đếm pixel theo mã lớp 0..11 (12 phần tử, phần tử cuối là Ignore)."""
+    return np.bincount(data['masks'].numpy().ravel(), minlength=NUM_CLASSES + 1)
+
+
+pixel_rows = []
+counts_by_split = {}
+for split, d in [('train', train_data), ('val', val_data), ('test', test_data)]:
+    counts = count_pixels(d)
+    counts_by_split[split] = counts
+    valid_total = counts[:NUM_CLASSES].sum()
+    for i, name in enumerate(CLASS_NAMES + ['Ignore']):
+        pixel_rows.append(dict(split=split, class_name=name, pixels=int(counts[i]),
+                               fraction_valid=(counts[i] / valid_total) if i < NUM_CLASSES else np.nan))
+pixel_df = pd.DataFrame(pixel_rows)
+pixel_df.to_csv(OUTPUT_DIR / 'pixel_distribution.csv', index=False)
+display(pixel_df.pivot(index='class_name', columns='split', values='pixels')
+        .reindex(CLASS_NAMES + ['Ignore'])[['train', 'val', 'test']])
+print('Tổng pixel hợp lệ ở test:', int(counts_by_split['test'][:NUM_CLASSES].sum()),
+      '| Pedestrian ở test:', int(counts_by_split['test'][PEDESTRIAN]))
+
+fig, ax = plt.subplots(figsize=(10, 4.5))
+(pixel_df.dropna(subset=['fraction_valid'])
+ .pivot(index='class_name', columns='split', values='fraction_valid')
+ .reindex(CLASS_NAMES)[['train', 'val', 'test']]
+ .plot.bar(ax=ax, rot=35, logy=True))
+ax.set_ylabel('Tỉ lệ pixel hợp lệ (thang log)'); ax.set_title('Phân bố pixel theo lớp'); ax.grid(axis='y', alpha=0.25)
+finish_figure(fig, '02_pixel_distribution.png')
+
+# Baseline "ngây thơ": dự đoán lớp phổ biến nhất của train cho MỌI pixel validation
+train_counts = counts_by_split['train'][:NUM_CLASSES]
+val_counts = counts_by_split['val'][:NUM_CLASSES]
+majority_class = int(np.argmax(train_counts))
+majority_iou = np.zeros(NUM_CLASSES)
+majority_iou[majority_class] = val_counts[majority_class] / val_counts.sum()
+majority_df = pd.DataFrame([{'predicted_class': CLASS_NAMES[majority_class],
+                             'val_pixel_accuracy': majority_iou[majority_class],
+                             'val_miou': majority_iou.mean()}])
+display(majority_df.round(4))
+majority_df.to_csv(OUTPUT_DIR / 'majority_baseline.csv', index=False)
+
+
+# **Hướng dẫn đọc kết quả.**
+# - Xác định lớp nhỏ nhất (thường là *Bicyclist*, *Pedestrian*, *Pole*, *SignSymbol*) và lớp lớn nhất (*Road*, *Building*).
+# - Baseline "luôn đoán lớp phổ biến nhất" cho Pixel Accuracy vào khoảng 1/4 nhưng **mIoU chỉ vài phần trăm** vì 10 lớp còn lại có IoU = 0. Mọi mô hình học được phải vượt rõ rệt mốc này.
+# - Phân bố train/val/test không giống nhau hoàn toàn (ảnh lấy từ các đoạn video khác nhau) — đây là lý do cần luôn so sánh val với test ở cuối.
+
+
+# ## 3. Xây dựng mô hình Mini U-Net (`03_models`)
+# ### 3.1. Các block cơ bản và kiến trúc
+# **Encoder** thu nhỏ bản đồ đặc trưng để học ngữ cảnh; **decoder** tăng dần độ phân giải; **skip connection** nối đặc trưng cùng độ phân giải từ encoder sang decoder để giữ chi tiết biên (slide 4).
+#
+# Với đầu vào `3 × 96 × 128` và `c = 16` (kích thước đọc theo thứ tự *kênh × cao × rộng*):
+#
+# | Tầng | Đầu ra | Ghi chú |
+# |---|---|---|
+# | `enc1` | 16 × 96 × 128 | ConvBlock |
+# | `enc2` | 32 × 48 × 64 | sau pooling 1 |
+# | `enc3` | 64 × 24 × 32 | sau pooling 2 |
+# | `bottleneck` | 128 × 12 × 16 | sau pooling 3 |
+# | `dec3` | 64 × 24 × 32 | phóng to 128 kênh + nối 64 kênh từ `enc3` = **192 kênh vào** → 64 kênh ra |
+# | `dec2` | 32 × 48 × 64 | 64 + 32 = 96 kênh vào |
+# | `dec1` | 16 × 96 × 128 | 32 + 16 = 48 kênh vào |
+# | `head` | 11 × 96 × 128 | tích chập 1 × 1 → **11 điểm số (logits) cho mỗi pixel** |
+#
+# Tham số `use_skip=False` tạo mô hình **Encoder–Decoder không skip** (cùng độ rộng, cùng head) để kiểm chứng lợi ích của skip connection.
+
+class ConvBlock(nn.Module):
+    """Hai convolution 3x3, mỗi convolution có BatchNorm và ReLU."""
+    def __init__(self, in_channels: int, out_channels: int):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels), nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels), nn.ReLU(inplace=True))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
+class UpBlock(nn.Module):
+    """Phóng to bằng bilinear, (tùy chọn) nối skip theo chiều kênh, rồi tinh chỉnh bằng ConvBlock."""
+    def __init__(self, in_channels: int, skip_channels: int, out_channels: int, use_skip: bool):
+        super().__init__()
+        self.use_skip = use_skip
+        self.conv = ConvBlock(in_channels + (skip_channels if use_skip else 0), out_channels)
+
+    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        x = F.interpolate(x, size=skip.shape[-2:], mode='bilinear', align_corners=False)
+        if self.use_skip:
+            x = torch.cat([x, skip], dim=1)
+        return self.conv(x)
+
+
+class SegmentationNet(nn.Module):
+    """Encoder–decoder; use_skip=True cho Mini U-Net."""
+    def __init__(self, num_classes: int = NUM_CLASSES, base_channels: int = BASE_CHANNELS, use_skip: bool = True):
+        super().__init__()
+        c = base_channels
+        self.enc1 = ConvBlock(3, c)
+        self.enc2 = ConvBlock(c, 2 * c)
+        self.enc3 = ConvBlock(2 * c, 4 * c)
+        self.pool = nn.MaxPool2d(2)
+        self.bottleneck = ConvBlock(4 * c, 8 * c)
+        self.dec3 = UpBlock(8 * c, 4 * c, 4 * c, use_skip)
+        self.dec2 = UpBlock(4 * c, 2 * c, 2 * c, use_skip)
+        self.dec1 = UpBlock(2 * c, c, c, use_skip)
+        self.head = nn.Conv2d(c, num_classes, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        e1 = self.enc1(x)
+        e2 = self.enc2(self.pool(e1))
+        e3 = self.enc3(self.pool(e2))
+        b = self.bottleneck(self.pool(e3))
+        d3 = self.dec3(b, e3)
+        d2 = self.dec2(d3, e2)
+        d1 = self.dec1(d2, e1)
+        return self.head(d1)            # logits [B, 11, H, W] — CHƯA qua softmax
+
+
+def count_parameters(model: nn.Module) -> int:
+    """Số tham số học được."""
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+# ### 3.2. Kiểm tra shape và số tham số
+# Dùng *forward hook* để quan sát kích thước bản đồ đặc trưng với dữ liệu giả (không huấn luyện). Phải khớp bảng ở mục 3.1.
+
+LAYER_ORDER = ['enc1', 'enc2', 'enc3', 'bottleneck', 'dec3', 'dec2', 'dec1', 'head']
+EXPECTED_SHAPES = {'enc1': (2, 16, 96, 128), 'enc2': (2, 32, 48, 64), 'enc3': (2, 64, 24, 32),
+                   'bottleneck': (2, 128, 12, 16), 'dec3': (2, 64, 24, 32), 'dec2': (2, 32, 48, 64),
+                   'dec1': (2, 16, 96, 128), 'head': (2, NUM_CLASSES, 96, 128)}
+
+shape_rows, param_rows = [], []
+for name, use_skip in [('EncoderDecoder', False), ('UNet', True)]:
+    model = SegmentationNet(use_skip=use_skip).to(DEVICE).eval()
+    hooks = []
+
+    def make_hook(model_name: str, layer_name: str):
+        def hook(module, inputs, output):
+            shape_rows.append({'model': model_name, 'layer': layer_name, 'shape': tuple(output.shape)})
+        return hook
+
+    for layer_name in LAYER_ORDER:
+        hooks.append(getattr(model, layer_name).register_forward_hook(make_hook(name, layer_name)))
+    with torch.inference_mode():
+        logits = model(torch.randn(2, 3, IMAGE_H, IMAGE_W, device=DEVICE))
+    for h in hooks:
+        h.remove()
+    assert logits.shape == (2, NUM_CLASSES, IMAGE_H, IMAGE_W)
+    param_rows.append({'model': name, 'trainable_params': count_parameters(model)})
+    del model, logits
+
+shape_df = pd.DataFrame(shape_rows)
+for r in shape_df.itertuples():
+    assert r.shape == EXPECTED_SHAPES[r.layer], f'{r.model}/{r.layer}: {r.shape} != {EXPECTED_SHAPES[r.layer]}'
+param_df = pd.DataFrame(param_rows)
+display(shape_df.assign(shape=shape_df['shape'].astype(str)).pivot(index='layer', columns='model', values='shape').reindex(LAYER_ORDER))
+display(param_df)
+shape_df.assign(shape=shape_df['shape'].astype(str)).to_csv(OUTPUT_DIR / 'tensor_shapes.csv', index=False)
+param_df.to_csv(OUTPUT_DIR / 'model_parameters.csv', index=False)
+
+
+# **Hướng dẫn đọc kết quả.**
+# - Encoder giảm H, W (96 × 128 → 12 × 16), decoder khôi phục lại; `head` giữ **11 kênh** (một điểm số cho mỗi lớp).
+# - Sau ba lần pooling lưới chỉ còn 12 × 16: một cột đèn hẹp có thể "biến mất" ở độ phân giải này — đó là lý do cần skip connection.
+# - Hai kiến trúc cho **cùng shape đầu ra**, nhưng U-Net có nhiều tham số hơn một chút (~0,49 triệu so với ~0,44 triệu) vì decoder nhận thêm kênh từ skip. Ghi nhận điều này khi diễn giải kết quả so sánh.
+
+
+# ## 4. Hàm loss và độ đo (`04_engine`)
+# ### 4.1. Cross-Entropy và Soft Dice
+# - **Cross-Entropy (CE):** tại mỗi pixel, mức phạt = −ln(xác suất của lớp đúng). Xác suất đúng càng thấp, phạt càng nặng.
+# - **Soft Dice loss:** dùng *xác suất liên tục* (không argmax) để gradient lan truyền được; đo mức khớp **vùng** theo từng lớp nên bớt bị lớp lớn lấn át. Ở đây tính trung bình trên các lớp **có trong nhãn thật của batch**, rồi lấy `1 − Dice`.
+# - **Loss kết hợp:** `0,5 × CE + 0,5 × Soft Dice`.
+# - Pixel có mã **11 bị bỏ qua** ở cả hai hàm (gradient tại các pixel này bằng 0).
+#
+# Để so sánh công bằng giữa các thí nghiệm, **CE đánh giá chung** luôn dùng cùng một định nghĩa; giá trị `objective` của CE+Dice có thang đo khác CE đơn nên **không so sánh trực tiếp** với nhau.
+
+# Ví dụ số trong slide 5: mức phạt CE khi xác suất lớp đúng giảm từ 0,9 xuống 0,1
+for p in (0.9, 0.1):
+    print(f'Xác suất đúng = {p}:  CE = -ln({p}) = {-math.log(p):.3f}')
+
+
+def soft_dice_loss(logits: torch.Tensor, masks: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Soft Dice theo lớp trên cả batch; bỏ pixel ignore; trung bình các lớp có trong nhãn thật."""
+    probs = logits.float().softmax(dim=1)
+    valid = masks != IGNORE_INDEX
+    safe_masks = masks.masked_fill(~valid, 0)
+    targets = F.one_hot(safe_masks, NUM_CLASSES).permute(0, 3, 1, 2).float()
+    probs = probs * valid.unsqueeze(1)
+    targets = targets * valid.unsqueeze(1)
+    dims = (0, 2, 3)
+    intersection = (probs * targets).sum(dims)
+    target_sum = targets.sum(dims)
+    denom = probs.sum(dims) + target_sum
+    dice = (2 * intersection + eps) / (denom + eps)
+    present = (target_sum > 0).float()
+    return ((1 - dice) * present).sum() / present.sum().clamp_min(1)
+
+
+class SegmentationLoss(nn.Module):
+    """Trả về (objective để huấn luyện, CE chuẩn, số pixel hợp lệ)."""
+    def __init__(self, loss_type: str):
+        super().__init__()
+        assert loss_type in ('ce', 'ce_dice')
+        self.loss_type = loss_type
+
+    def forward(self, logits: torch.Tensor, masks: torch.Tensor):
+        n_valid = (masks != IGNORE_INDEX).sum()
+        ce = F.cross_entropy(logits.float(), masks, ignore_index=IGNORE_INDEX,
+                             reduction='sum') / n_valid.clamp_min(1)
+        objective = ce if self.loss_type == 'ce' else 0.5 * ce + 0.5 * soft_dice_loss(logits, masks)
+        return objective, ce, n_valid
+
+
+# ### 4.2. Confusion matrix và các độ đo toàn split
+# Với mỗi pixel hợp lệ, mã hóa cặp (nhãn thật, dự đoán) thành `true × C + pred` rồi `bincount` → ma trận C × C (**hàng = nhãn thật, cột = dự đoán**). Từ đó:
+#
+# - **Pixel Accuracy** = tổng đường chéo / tổng ma trận;
+# - **IoU** của lớp k = TP / (TP + FP + FN) = giao / hợp;
+# - **Dice** của lớp k = 2·TP / (2·TP + FP + FN);
+# - **mIoU, mDice** = trung bình các lớp hợp lệ.
+#
+# Số đếm được **cộng dồn trên toàn tập** rồi mới tính IoU từng lớp — không lấy trung bình IoU của từng ảnh.
+
+def confusion_matrix_pixels(masks: torch.Tensor, predictions: torch.Tensor) -> torch.Tensor:
+    """Hàng = nhãn thật, cột = dự đoán; bỏ pixel ignore."""
+    valid = masks != IGNORE_INDEX
+    encoded = masks[valid] * NUM_CLASSES + predictions[valid]
+    return torch.bincount(encoded, minlength=NUM_CLASSES ** 2).reshape(NUM_CLASSES, NUM_CLASSES)
+
+
+def metrics_from_confusion(confusion: torch.Tensor) -> dict:
+    """Pixel accuracy, mIoU, mDice và IoU/Dice từng lớp từ confusion matrix."""
+    cm = confusion.detach().cpu().numpy().astype(np.float64)
+    tp = np.diag(cm)
+    gt = cm.sum(axis=1)
+    pred = cm.sum(axis=0)
+    union = gt + pred - tp
+    iou = np.divide(tp, union, out=np.full(NUM_CLASSES, np.nan), where=union > 0)
+    dice = np.divide(2 * tp, gt + pred, out=np.full(NUM_CLASSES, np.nan), where=(gt + pred) > 0)
+    return {'pixel_accuracy': float(tp.sum() / cm.sum()) if cm.sum() else float('nan'),
+            'miou': float(np.nanmean(iou)) if np.any(union > 0) else float('nan'),
+            'mdice': float(np.nanmean(dice)) if np.any(union > 0) else float('nan'),
+            'class_iou': iou, 'class_dice': dice, 'confusion': cm.astype(np.int64)}
+
+
+# ----- Kiểm tra bằng ví dụ tính tay ở slide 6 (mặt nạ 3x3; mã 1 = vật thể, 0 = nền, 11 = bỏ qua) -----
+gt_3x3 = torch.tensor([[1, 1, 1], [1, 0, 0], [0, 0, 11]])
+pred_3x3 = torch.tensor([[1, 1, 0], [1, 1, 0], [0, 0, 1]])
+cm3 = confusion_matrix_pixels(gt_3x3, pred_3x3)
+m3 = metrics_from_confusion(cm3)
+print('Lớp vật thể (mã 1): IoU =', round(m3['class_iou'][1], 4), '| Dice =', round(m3['class_dice'][1], 4))
+print('Pixel Accuracy trên 8 pixel hợp lệ =', round(m3['pixel_accuracy'], 4))
+assert cm3.sum().item() == 8                            # ô có nhãn 11 bị loại
+assert np.isclose(m3['class_iou'][1], 3 / 5)            # IoU  = 3 / (3 + 1 + 1) = 60 %
+assert np.isclose(m3['class_dice'][1], 6 / 8)           # Dice = 2*3 / (4 + 4)   = 75 %
+assert np.isclose(m3['pixel_accuracy'], 6 / 8)
+iou_v = m3['class_iou'][1]
+assert np.isclose(m3['class_dice'][1], 2 * iou_v / (1 + iou_v))   # quan hệ Dice = 2·IoU / (1 + IoU)
+
+# ----- Kiểm tra loss: hữu hạn và gradient = 0 tại pixel ignore -----
+z = torch.randn(1, NUM_CLASSES, 3, 3, requires_grad=True)
+loss_test, ce_test, n_test = SegmentationLoss('ce_dice')(z, gt_3x3.unsqueeze(0))
+loss_test.backward()
+assert n_test.item() == 8 and torch.isfinite(z.grad).all().item()
+assert z.grad[0, :, 2, 2].abs().sum().item() == 0       # pixel (2,2) có nhãn 11
+print('CE =', round(ce_test.item(), 4), '| objective 0,5·CE + 0,5·Dice =', round(loss_test.item(), 4))
+print('✔ Tất cả kiểm tra metric/loss đều đạt.')
+
+
+# **Hướng dẫn đọc kết quả.** Ô trên tái hiện đúng ví dụ ở slide 6: mô hình dự đoán đúng 3 pixel của vật thể, **bỏ sót 1** và **gán thừa 1** ⇒ **IoU = 3/(3+1+1) = 60 %**, **Dice = 2·3/(4+4) = 75 %**. Ô góc dưới bên phải có nhãn 11 nên bị loại khỏi mọi phép đếm; nếu tính cả nền thì Pixel Accuracy = 6/8 = 75 %. Các `assert` đều phải đạt trước khi chạy huấn luyện.
+
+
+# ### 4.3. Hàm train và evaluate dùng chung
+# - `train_one_epoch`: forward với AMP (fp16), tính loss, backward, cập nhật trọng số. Độ đo train được tính **trong lúc đang cập nhật mô hình** (và có augmentation nếu bật), nên thường hơi "xấu" hơn đo lại sau epoch.
+# - `evaluate`: không gradient, không augmentation, **cùng một CE và cùng độ đo** cho mọi split.
+
+def train_one_epoch(model: nn.Module, loader: DataLoader, criterion: SegmentationLoss,
+                    optimizer: torch.optim.Optimizer, scaler) -> dict:
+    """Huấn luyện một epoch và trả thống kê."""
+    model.train()
+    cm = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long, device=DEVICE)
+    ce_sum = torch.zeros((), device=DEVICE)
+    objective_sum = torch.zeros((), device=DEVICE)
+    pixel_count = torch.zeros((), dtype=torch.long, device=DEVICE)
+    num_images = 0
+    for images, masks, _ in loader:
+        images = images.to(DEVICE, non_blocking=True)
+        masks = masks.to(DEVICE, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=USE_AMP):
+            logits = model(images)
+            objective, ce, n_valid = criterion(logits, masks)
+        scaler.scale(objective).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        with torch.no_grad():
+            cm += confusion_matrix_pixels(masks, logits.detach().argmax(dim=1))
+            ce_sum += ce.detach() * n_valid
+            pixel_count += n_valid
+            objective_sum += objective.detach() * images.size(0)
+        num_images += images.size(0)
+    metrics = metrics_from_confusion(cm)
+    metrics.update(ce_loss=float((ce_sum / pixel_count.clamp_min(1)).item()),
+                   objective=float((objective_sum / num_images).item()))
+    return metrics
+
+
+@torch.inference_mode()
+def evaluate(model: nn.Module, loader: DataLoader) -> dict:
+    """Đánh giá toàn split bằng CE chuẩn và confusion matrix cộng dồn."""
+    model.eval()
+    criterion = SegmentationLoss('ce')
+    cm = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long, device=DEVICE)
+    ce_sum = torch.zeros((), device=DEVICE)
+    pixel_count = torch.zeros((), dtype=torch.long, device=DEVICE)
+    for images, masks, _ in loader:
+        images = images.to(DEVICE, non_blocking=True)
+        masks = masks.to(DEVICE, non_blocking=True)
+        with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=USE_AMP):
+            logits = model(images)
+        _, ce, n_valid = criterion(logits, masks)
+        cm += confusion_matrix_pixels(masks, logits.argmax(dim=1))
+        ce_sum += ce * n_valid
+        pixel_count += n_valid
+    metrics = metrics_from_confusion(cm)
+    metrics['ce_loss'] = float((ce_sum / pixel_count.clamp_min(1)).item())
+    return metrics
+
+
+def test_model(model: nn.Module, test_loader: DataLoader) -> dict:
+    """Chỉ gọi sau khi đã chốt mô hình trên validation."""
+    return evaluate(model, test_loader)
+
+
+# ## 5. Quy trình huấn luyện và thiết kế thí nghiệm (`05_training`)
+# ### 5.1. Bốn thí nghiệm
+#
+# | ID | Kiến trúc | Augmentation | Loss | So sánh để trả lời câu hỏi |
+# |---|---|---|---|---|
+# | **A** | Mini U-Net | Không | CE | Baseline học được |
+# | **B** | Mini U-Net | Lật ngang + độ sáng/tương phản | CE | B − A: augmentation có giảm overfitting? |
+# | **C** | Mini U-Net | Có | **CE + Dice** | C − B: đổi loss có cứu được lớp nhỏ? *(mô hình "C" trong slide 5 và 7)* |
+# | **D** | Encoder–Decoder **không skip** | Có | CE + Dice | C − D: skip connection giúp bao nhiêu? |
+#
+# Điều kiện chung: AdamW, cosine annealing (LR giảm dần trong 30 epoch), batch 16, seed 42, **mỗi run khởi tạo lại mô hình và optimizer**. Lưu checkpoint có **validation CE thấp nhất**; chọn mô hình thắng theo **validation mIoU** tại checkpoint đó. Mọi thí nghiệm dùng cùng split và cùng seed để giảm nhiễu khi so sánh.
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    name: str
+    use_skip: bool
+    augment: bool
+    loss_type: str
+
+
+EXPERIMENTS = [ExperimentConfig('A_UNet_CE', True, False, 'ce'),
+               ExperimentConfig('B_UNet_Aug_CE', True, True, 'ce'),
+               ExperimentConfig('C_UNet_Aug_CEDice', True, True, 'ce_dice'),
+               ExperimentConfig('D_EncDec_Aug_CEDice', False, True, 'ce_dice')]
+(OUTPUT_DIR / 'experiments.json').write_text(json.dumps([asdict(e) for e in EXPERIMENTS], indent=2), encoding='utf-8')
+display(pd.DataFrame([asdict(e) for e in EXPERIMENTS]))
+
+
+def load_best_model(experiment: ExperimentConfig, checkpoint_path: Path) -> nn.Module:
+    """Nạp lại checkpoint tốt nhất (theo validation CE) của một thí nghiệm."""
+    model = SegmentationNet(use_skip=experiment.use_skip).to(DEVICE)
+    checkpoint = torch.load(checkpoint_path, map_location=DEVICE)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    return model.eval()
+
+
+def fit_model(model: nn.Module, train_loader: DataLoader, val_loader: DataLoader,
+              experiment: ExperimentConfig, checkpoint_path: Path):
+    """Huấn luyện đủ NUM_EPOCHS, log từng epoch, lưu checkpoint có validation CE thấp nhất."""
+    criterion = SegmentationLoss(experiment.loss_type)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS, eta_min=LEARNING_RATE / 20)
+    scaler = torch.amp.GradScaler(DEVICE.type, enabled=USE_AMP)
+    history, best_val_loss, best_epoch = [], math.inf, 0
+    for epoch in range(1, NUM_EPOCHS + 1):
+        start = time.perf_counter()
+        lr = optimizer.param_groups[0]['lr']
+        train = train_one_epoch(model, train_loader, criterion, optimizer, scaler)
+        val = evaluate(model, val_loader)
+        scheduler.step()
+        row = {'epoch': epoch, 'lr': lr, 'seconds': time.perf_counter() - start,
+               'train_objective': train['objective'], 'train_ce': train['ce_loss'], 'val_ce': val['ce_loss']}
+        for metric in ['pixel_accuracy', 'miou', 'mdice']:
+            row[f'train_{metric}'] = train[metric]
+            row[f'val_{metric}'] = val[metric]
+        for i, name in enumerate(CLASS_NAMES):
+            row[f'val_iou_{name}'] = val['class_iou'][i]
+            row[f'val_dice_{name}'] = val['class_dice'][i]
+        if not all(math.isfinite(row[k]) for k in ['train_objective', 'train_ce', 'val_ce', 'val_miou']):
+            raise RuntimeError(f'Loss/metric không hữu hạn ở {experiment.name}, epoch {epoch}')
+        improved = val['ce_loss'] < best_val_loss
+        if improved:
+            best_val_loss, best_epoch = val['ce_loss'], epoch
+            torch.save({'model_state_dict': model.state_dict(), 'epoch': epoch,
+                        'val_ce': best_val_loss, 'experiment': asdict(experiment)}, checkpoint_path)
+        row['best_checkpoint'] = improved
+        history.append(row)
+        pd.DataFrame(history).to_csv(checkpoint_path.parent / 'history.csv', index=False)
+        print(f"Epoch {epoch:02d}/{NUM_EPOCHS} | LR {lr:.2e} | Obj {train['objective']:.4f} | "
+              f"CE {train['ce_loss']:.4f}/{val['ce_loss']:.4f} | "
+              f"mIoU {train['miou']:.4f}/{val['miou']:.4f} | "
+              f"PixAcc {train['pixel_accuracy']:.4f}/{val['pixel_accuracy']:.4f} | "
+              f"{row['seconds']:.1f}s{'  <- best CE' if improved else ''}")
+    return pd.DataFrame(history), best_epoch
+
+
+# **Hướng dẫn đọc log.** Mỗi dòng in dạng `train/validation`. Hãy theo dõi: (1) CE validation giảm rồi có thể tăng lại (dấu hiệu overfitting — dữ liệu chỉ có 367 ảnh); (2) khoảng cách mIoU train − validation; (3) epoch được đánh dấu `<- best CE` là epoch lưu checkpoint.
+
+
+# ### 5.2. Hàm chạy thí nghiệm và vẽ đường học
+
+def class_metrics_table(metrics: dict) -> pd.DataFrame:
+    """IoU, Dice và số pixel ground truth theo lớp."""
+    return pd.DataFrame({'class_name': CLASS_NAMES, 'iou': metrics['class_iou'],
+                         'dice': metrics['class_dice'], 'gt_pixels': metrics['confusion'].sum(axis=1)})
+
+
+def plot_learning_curves(history: pd.DataFrame, name: str, best_epoch: int) -> None:
+    """Đường học: CE, mIoU, mDice, Pixel Accuracy, IoU từng lớp và learning rate."""
+    fig, axes = plt.subplots(2, 3, figsize=(16, 8))
+    for ax, key, label in zip(axes.flat[:4], ['ce', 'miou', 'mdice', 'pixel_accuracy'],
+                              ['Cross Entropy', 'mIoU', 'mDice', 'Pixel accuracy']):
+        ax.plot(history.epoch, history[f'train_{key}'], marker='o', ms=3, label='Train')
+        ax.plot(history.epoch, history[f'val_{key}'], marker='o', ms=3, label='Validation')
+        ax.axvline(best_epoch, color='gray', linestyle='--', label='Epoch CE tốt nhất')
+        ax.set_title(label); ax.set_xlabel('Epoch'); ax.grid(alpha=0.25); ax.legend(fontsize=8)
+    ax = axes.flat[4]
+    for i, class_name in enumerate(CLASS_NAMES):
+        ax.plot(history.epoch, history[f'val_iou_{class_name}'], color=PALETTE[i] * 0.85, label=class_name)
+    ax.axvline(best_epoch, color='gray', linestyle='--')
+    ax.set_title('IoU validation theo lớp'); ax.set_xlabel('Epoch'); ax.grid(alpha=0.25); ax.legend(fontsize=6, ncol=2)
+    axes.flat[5].plot(history.epoch, history.lr, marker='o', ms=3)
+    axes.flat[5].set_title('Learning rate'); axes.flat[5].set_xlabel('Epoch'); axes.flat[5].grid(alpha=0.25)
+    fig.suptitle(name); fig.tight_layout()
+    finish_figure(fig, f'{name}_learning_curves.png')
+
+
+results = {}
+
+
+def run_experiment(experiment: ExperimentConfig) -> dict:
+    """Huấn luyện, chọn checkpoint theo validation CE, đánh giá lại và lưu kết quả."""
+    seed_everything(SEED)
+    exp_dir = OUTPUT_DIR / experiment.name
+    exp_dir.mkdir(exist_ok=True)
+    checkpoint_path = exp_dir / 'best_model.pt'
+    train_loader = make_loader(train_aug_ds if experiment.augment else train_ds, shuffle=True)
+    val_loader = make_loader(val_ds)
+    model = SegmentationNet(use_skip=experiment.use_skip).to(DEVICE)
+    n_params = count_parameters(model)
+    print(f'=== {experiment.name} | tham số: {n_params:,} ===')
+    history, best_epoch = fit_model(model, train_loader, val_loader, experiment, checkpoint_path)
+    del model
+    model = load_best_model(experiment, checkpoint_path)
+    val = evaluate(model, val_loader)                      # đo lại tại checkpoint tốt nhất
+    best_row = history.loc[history.epoch == best_epoch].iloc[0]
+    summary = dict(experiment=experiment.name, parameters=int(n_params), best_epoch=int(best_epoch),
+                   val_ce=float(val['ce_loss']), val_miou=float(val['miou']), val_mdice=float(val['mdice']),
+                   val_pixel_accuracy=float(val['pixel_accuracy']),
+                   train_miou_at_best=float(best_row.train_miou),
+                   miou_gap_at_best=float(best_row.train_miou - val['miou']),
+                   peak_val_miou=float(history.val_miou.max()),
+                   peak_val_miou_epoch=int(history.loc[history.val_miou.idxmax(), 'epoch']),
+                   seconds=float(history.seconds.sum()))
+    for i, class_name in enumerate(CLASS_NAMES):
+        summary[f'val_iou_{class_name}'] = float(val['class_iou'][i])
+    plot_learning_curves(history, experiment.name, best_epoch)
+    display(class_metrics_table(val).round(4))
+    print(f"Checkpoint tốt nhất: epoch {best_epoch} | val mIoU {val['miou']:.4f} | "
+          f"Pixel Acc {val['pixel_accuracy']:.4f} | IoU Pedestrian {val['class_iou'][PEDESTRIAN]:.4f}")
+    del model
+    torch.cuda.empty_cache()
+    return dict(config=experiment, history=history, checkpoint=checkpoint_path, summary=summary, validation=val)
+
+
+# ## 6. Thực hiện các thí nghiệm (`06_experiments`)
+# Mỗi thí nghiệm chạy khoảng 1–3 phút trên T4. Ô nào chạy xong sẽ in bảng IoU từng lớp và đường học.
+#
+# ### 6.1. A — Mini U-Net + Cross-Entropy (baseline)
+# Không augmentation. Quan sát: lớp lớn (Road, Building, Sky) thường học rất nhanh; lớp nhỏ (Pedestrian, Bicyclist, Pole) học chậm hoặc không học được.
+
+results['A'] = run_experiment(EXPERIMENTS[0])
+
+
+# ### 6.2. B — Thêm Data Augmentation
+# Chỉ bật augmentation (lật ngang + độ sáng/tương phản), mọi thứ khác giữ nguyên A. Validation **không** augmentation. Kỳ vọng: giảm khoảng cách giữa train và validation (overfitting).
+
+results['B'] = run_experiment(EXPERIMENTS[1])
+
+
+# ### 6.3. C — Đổi loss sang 0,5·CE + 0,5·Soft Dice
+# So với B chỉ khác hàm mục tiêu; CE validation và tiêu chí chọn checkpoint giữ nguyên. Dice tối ưu độ chồng lấp theo lớp nên **có thể** giúp lớp nhỏ, nhưng không phải lúc nào cũng cải thiện.
+
+results['C'] = run_experiment(EXPERIMENTS[2])
+
+
+# ### 6.4. D — Bỏ skip connection (Encoder–Decoder)
+# Giữ nguyên cấu hình C nhưng decoder **không** nhận đặc trưng từ encoder. Mô hình phải khôi phục biên vật thể chỉ từ bản đồ 12 × 16 ở bottleneck.
+
+results['D'] = run_experiment(EXPERIMENTS[3])
+
+
+# ## 7. So sánh mô hình và phân tích lỗi trên validation (`07_analysis`)
+# ### 7.1. Tổng hợp định lượng và chọn mô hình
+# Dùng kết quả tại checkpoint có CE validation thấp nhất. **Mô hình thắng = validation mIoU cao nhất.** Ta chọn theo mIoU (không phải Pixel Accuracy) vì mIoU cho mỗi lớp trọng số như nhau, nên phản ánh khả năng với cả lớp nhỏ.
+
+KEYS = ['A', 'B', 'C', 'D']
+summary_df = pd.DataFrame([results[k]['summary'] for k in KEYS])
+summary_df.to_csv(OUTPUT_DIR / 'experiment_summary.csv', index=False)
+cols = ['experiment', 'parameters', 'best_epoch', 'val_ce', 'val_miou', 'val_mdice', 'val_pixel_accuracy',
+        'val_iou_Pedestrian', 'val_iou_Bicyclist', 'val_iou_Pole', 'miou_gap_at_best', 'seconds']
+display(summary_df[cols].round(4))
+
+# Mỗi dòng: (so sánh, yếu tố được kiểm chứng)
+pairs = [('B', 'A', 'Augmentation'), ('C', 'B', 'CE + Dice'), ('C', 'D', 'Skip connection')]
+comparisons = []
+for after, before, factor in pairs:
+    a, b = results[before]['summary'], results[after]['summary']
+    comparisons.append({'factor': factor, 'comparison': f'{after} − {before}',
+                        'delta_miou_pp': 100 * (b['val_miou'] - a['val_miou']),
+                        'delta_pixel_acc_pp': 100 * (b['val_pixel_accuracy'] - a['val_pixel_accuracy']),
+                        'delta_pedestrian_iou_pp': 100 * (b['val_iou_Pedestrian'] - a['val_iou_Pedestrian']),
+                        'delta_bicyclist_iou_pp': 100 * (b['val_iou_Bicyclist'] - a['val_iou_Bicyclist']),
+                        'delta_ce': b['val_ce'] - a['val_ce']})
+comparison_df = pd.DataFrame(comparisons)
+display(comparison_df.round(3))
+comparison_df.to_csv(OUTPUT_DIR / 'ablation_deltas.csv', index=False)
+
+fig, axes = plt.subplots(1, 2, figsize=(15, 4.8))
+plot_df = summary_df.assign(id=KEYS).set_index('id')
+plot_df[['val_miou', 'val_mdice', 'val_pixel_accuracy']].plot.bar(ax=axes[0], rot=0)
+class_cols = [f'val_iou_{c}' for c in CLASS_NAMES]
+plot_df[class_cols].rename(columns={f'val_iou_{c}': c for c in CLASS_NAMES}).plot.bar(
+    ax=axes[1], rot=0, color=[PALETTE[i] * 0.9 for i in range(NUM_CLASSES)])
+for ax, title in zip(axes, ['Độ đo validation', 'IoU validation theo lớp']):
+    ax.set_ylim(0, 1); ax.set_title(title); ax.grid(axis='y', alpha=0.25)
+axes[1].legend(fontsize=7, ncol=3)
+fig.tight_layout(); finish_figure(fig, '03_experiment_comparison.png')
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
+for key in KEYS:
+    h = results[key]['history']
+    axes[0].plot(h.epoch, h.val_ce, marker='o', ms=3, label=key)
+    axes[1].plot(h.epoch, h.val_miou, marker='o', ms=3, label=key)
+for ax, title in zip(axes, ['Validation CE', 'Validation mIoU']):
+    ax.set_title(title); ax.set_xlabel('Epoch'); ax.grid(alpha=0.25); ax.legend()
+fig.tight_layout(); finish_figure(fig, '04_validation_curves_comparison.png')
+
+winner_key = sorted(KEYS, key=lambda k: (-results[k]['summary']['val_miou'], results[k]['summary']['val_ce'], k))[0]
+winner = results[winner_key]
+selection = {'selected_id': winner_key, 'summary': winner['summary'], 'experiment': asdict(winner['config']),
+             'checkpoint': str(winner['checkpoint'].relative_to(OUTPUT_DIR))}
+(OUTPUT_DIR / 'selection.json').write_text(json.dumps(selection, indent=2), encoding='utf-8')
+print('Mô hình được chọn:', winner['config'].name)
+print('Epoch CE tốt nhất:', winner['summary']['best_epoch'], '| Validation mIoU:', round(winner['summary']['val_miou'], 4))
+best_model = load_best_model(winner['config'], winner['checkpoint'])
+
+
+# **Hướng dẫn đọc kết quả.**
+# - Bảng `delta_*_pp` đọc theo **điểm phần trăm (pp)**: dương = yếu tố đó giúp ích. Chú ý cột `delta_pedestrian_iou_pp` và `delta_bicyclist_iou_pp` — nơi loss Dice thường tạo khác biệt rõ nhất.
+# - Khác biệt dưới ~1 pp trên 101 ảnh validation có thể chỉ là **nhiễu** do chạy một seed; đừng kết luận quá mạnh.
+# - `miou_gap_at_best` = mIoU train − mIoU validation: càng lớn càng overfitting. Kỳ vọng B < A.
+# - Số tham số của D nhỏ hơn A/B/C — khi diễn giải "lợi ích của skip" phải nhớ điều này.
+# - Nếu một lớp có IoU = 0 ở mọi mô hình, đó là dấu hiệu mô hình **không bao giờ dự đoán** lớp ấy.
+
+
+# ### 7.2. Confusion matrix của mô hình được chọn
+# Hàng = nhãn thật, cột = dự đoán. Hình bên phải **chuẩn hóa theo hàng**: ô (i, j) cho biết "trong các pixel thật sự thuộc lớp i, bao nhiêu % bị dự đoán là lớp j". Đường chéo chính chính là *recall* của từng lớp.
+
+def plot_confusion_matrix(confusion: np.ndarray, filename: str, split: str) -> None:
+    """Confusion matrix dạng chuẩn hóa theo hàng (và số đếm ở hình trái)."""
+    row_sum = confusion.sum(axis=1, keepdims=True)
+    normalized = np.divide(confusion, row_sum, out=np.zeros(confusion.shape, dtype=float), where=row_sum > 0)
+    fig, axes = plt.subplots(1, 2, figsize=(18, 7.5))
+    for ax, data, title, fmt in [(axes[0], confusion, 'Số pixel (thang log màu)', 'count'),
+                                 (axes[1], normalized, 'Chuẩn hóa theo hàng (recall trên đường chéo)', 'pct')]:
+        shown = np.log10(data + 1) if fmt == 'count' else data
+        im = ax.imshow(shown, cmap='Blues', vmin=0, vmax=None if fmt == 'count' else 1)
+        for i in range(NUM_CLASSES):
+            for j in range(NUM_CLASSES):
+                text = f'{data[i, j] / 1000:.0f}k' if fmt == 'count' else f'{data[i, j]:.0%}'
+                color = 'white' if shown[i, j] > shown.max() * 0.55 else 'black'
+                ax.text(j, i, text, ha='center', va='center', fontsize=7, color=color)
+        ax.set_xticks(range(NUM_CLASSES), CLASS_NAMES, rotation=45, ha='right')
+        ax.set_yticks(range(NUM_CLASSES), CLASS_NAMES)
+        ax.set_xlabel('Dự đoán'); ax.set_ylabel('Nhãn thật'); ax.set_title(title)
+        fig.colorbar(im, ax=ax, fraction=0.046)
+    fig.suptitle(f'Confusion matrix — {split}'); fig.tight_layout()
+    finish_figure(fig, filename)
+
+
+val_conf = winner['validation']['confusion']
+plot_confusion_matrix(val_conf, '05_validation_confusion.png', 'Validation')
+pd.DataFrame(val_conf, index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(OUTPUT_DIR / 'validation_confusion.csv')
+
+# Lớp thật bị nhầm sang lớp nào nhiều nhất
+norm = val_conf / val_conf.sum(axis=1, keepdims=True)
+confusions = [{'lớp thật': CLASS_NAMES[i], 'dự đoán nhầm thành': CLASS_NAMES[j], 'tỉ lệ pixel thật': norm[i, j]}
+              for i in range(NUM_CLASSES) for j in range(NUM_CLASSES) if i != j]
+display(pd.DataFrame(confusions).sort_values('tỉ lệ pixel thật', ascending=False).head(8).round(3))
+
+
+# **Hướng dẫn đọc kết quả.** Tìm các hàng có đường chéo thấp — đó là lớp mô hình nhận kém. Các nhầm lẫn điển hình trên đường phố: *Pavement ↔ Road* (cùng là mặt phẳng, màu giống nhau), *Pole/SignSymbol → Building/Tree* (vật mảnh bị "nuốt" bởi nền), *Pedestrian/Bicyclist → Building/Car/Road*. Bảng "nhầm nhiều nhất" liệt kê 8 cặp lỗi lớn nhất theo tỉ lệ.
+
+
+# ### 7.3. Phân tích mẫu tốt/xấu và lỗi không gian trên validation
+# Khác phân loại ảnh, mỗi ảnh phân đoạn có thể **đúng một phần**. Ta tính mIoU *theo từng ảnh* để xếp hạng, rồi vẽ: ảnh, mặt nạ thật, dự đoán, overlay và **bản đồ lỗi** (đỏ = pixel sai, xám đậm = ignore).
+
+@torch.inference_mode()
+def collect_predictions(model: nn.Module, dataset: CamVidDataset):
+    """Dự đoán toàn bộ dataset; trả bảng metric theo ảnh và dict {chỉ số ảnh: mặt nạ dự đoán}."""
+    model.eval()
+    rows, preds = [], {}
+    for images, masks, ids in make_loader(dataset):
+        with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=USE_AMP):
+            out = model(images.to(DEVICE, non_blocking=True)).argmax(dim=1).cpu()
+        for mask, pred, idx in zip(masks, out, ids.tolist()):
+            m = metrics_from_confusion(confusion_matrix_pixels(mask, pred))
+            row = {'index': idx, 'name': dataset.names[idx], 'image_miou': m['miou'],
+                   'error_fraction': 1 - m['pixel_accuracy'],
+                   'ped_bike_pixels': int(((mask == PEDESTRIAN) | (mask == BICYCLIST)).sum()),
+                   'iou_Pedestrian': m['class_iou'][PEDESTRIAN], 'iou_Bicyclist': m['class_iou'][BICYCLIST]}
+            rows.append(row)
+            preds[idx] = pred.long()
+    df = pd.DataFrame(rows).sort_values(['image_miou', 'index']).reset_index(drop=True)
+    return df, preds
+
+
+def show_predictions(dataset: CamVidDataset, preds: dict, indices: list, title: str, filename: str) -> None:
+    """Mỗi hàng: ảnh | mặt nạ thật | dự đoán | overlay | bản đồ lỗi."""
+    fig, axes = plt.subplots(len(indices), 5, figsize=(15, 2.6 * len(indices)), squeeze=False)
+    for r, idx in enumerate(indices):
+        image, gt, _ = dataset[int(idx)]
+        pred = preds[int(idx)]
+        rgb = denormalize(image)
+        valid = gt != IGNORE_INDEX
+        err_frac = ((gt != pred) & valid).sum().item() / max(valid.sum().item(), 1)
+        score = metrics_from_confusion(confusion_matrix_pixels(gt, pred))['miou']
+        axes[r, 0].imshow(rgb); axes[r, 0].set_title(f'{dataset.names[int(idx)]}', fontsize=9); axes[r, 0].axis('off')
+        plot_mask(axes[r, 1], gt, 'Nhãn thật')
+        plot_mask(axes[r, 2], pred, f'Dự đoán | mIoU ảnh {score:.3f}')
+        axes[r, 3].imshow(0.65 * rgb + 0.35 * PALETTE[mask_array(pred)])
+        axes[r, 3].set_title('Dự đoán chồng ảnh', fontsize=10); axes[r, 3].axis('off')
+        err = torch.zeros_like(gt)
+        err[valid & (gt != pred)] = 1
+        err[~valid] = 2
+        axes[r, 4].imshow(err.numpy(), cmap=ListedColormap(['#f4f4f4', '#e53935', '#444444']),
+                          vmin=0, vmax=2, interpolation='nearest')
+        axes[r, 4].set_title(f'Lỗi {err_frac:.1%}', fontsize=10); axes[r, 4].axis('off')
+    fig.suptitle(title)
+    fig.legend(handles=LEGEND, loc='lower center', ncol=6)
+    fig.tight_layout(rect=[0, 0.04, 1, 0.97])
+    finish_figure(fig, filename)
+
+
+val_df, val_preds = collect_predictions(best_model, val_ds)
+val_df.to_csv(OUTPUT_DIR / 'validation_image_metrics.csv', index=False)
+show_cols = ['name', 'image_miou', 'error_fraction']
+print('4 ảnh khó nhất (mIoU ảnh thấp nhất):'); display(val_df.head(4)[show_cols].round(4))
+show_predictions(val_ds, val_preds, val_df.head(4)['index'].tolist(), 'Validation — 4 ảnh khó nhất', '06_validation_worst_samples.png')
+print('4 ảnh dễ nhất:'); display(val_df.tail(4).iloc[::-1][show_cols].round(4))
+show_predictions(val_ds, val_preds, val_df.tail(4).iloc[::-1]['index'].tolist(), 'Validation — 4 ảnh dễ nhất', '06_validation_best_samples.png')
+
+# Phân phối mIoU theo ảnh
+fig, ax = plt.subplots(figsize=(7, 4))
+ax.hist(val_df.image_miou.dropna(), bins=15, edgecolor='white')
+ax.set_xlabel('mIoU theo ảnh'); ax.set_ylabel('Số ảnh'); ax.set_title('Phân phối mIoU theo ảnh (validation)'); ax.grid(alpha=0.25)
+finish_figure(fig, '07_validation_image_miou_hist.png')
+
+
+# **Hướng dẫn đọc kết quả.** Với ảnh khó, hãy tự hỏi: lỗi tập trung ở **biên** vật thể hay cả một vùng lớn? Vật nhỏ/mảnh (cột đèn, biển báo) có bị mất? Ảnh tối hoặc có bóng đổ có khó hơn không? Vùng đỏ trên bản đồ lỗi thường là dải mỏng quanh biên — đó là lỗi *độ phân giải* của ảnh 96 × 128, không hẳn là nhầm lớp.
+
+
+# #### Lớp nhỏ: người đi bộ và người đi xe đạp (slide 7)
+# Pixel Accuracy bị các lớp lớn "kéo" lên, nên có thể bỏ sót hoàn toàn *người đi bộ* mà vẫn đạt điểm cao. Ô dưới chọn 4 ảnh validation có **nhiều pixel người nhất** để xem mô hình có thấy họ không.
+
+people_df = val_df.sort_values('ped_bike_pixels', ascending=False).head(4)
+display(people_df[['name', 'ped_bike_pixels', 'iou_Pedestrian', 'iou_Bicyclist', 'image_miou']].round(4))
+show_predictions(val_ds, val_preds, people_df['index'].tolist(),
+                 'Validation — 4 ảnh có nhiều người đi bộ / đi xe đạp nhất', '06_validation_people_samples.png')
+v = winner['validation']
+print(f"Toàn validation: Pixel Accuracy {v['pixel_accuracy']:.2%} | mIoU {v['miou']:.2%} | "
+      f"IoU Pedestrian {v['class_iou'][PEDESTRIAN]:.2%} | IoU Bicyclist {v['class_iou'][BICYCLIST]:.2%}")
+
+
+# **Hướng dẫn đọc kết quả.** Hãy tìm người đi bộ (màu **đỏ**) ở cột "Nhãn thật" rồi nhìn cột "Dự đoán": mô hình tô đỏ đúng chỗ, tô thiếu, hay không tô gì? Số cuối cùng cho thấy khoảng cách giữa Pixel Accuracy và mIoU — trong slide 7, mô hình đạt Pixel Accuracy ≈ 80 % nhưng mIoU chỉ ≈ 36 % và IoU người đi bộ = 0 %. Kết quả của bạn có thể khác chút (khác seed, số epoch, phần cứng), nhưng **hiện tượng lệch** này sẽ vẫn xuất hiện.
+
+
+# ### 7.4. So sánh định tính bốn mô hình trên cùng ảnh validation
+# Mỗi hàng là một ảnh cố định; các cột là mặt nạ thật và dự đoán của A, B, C, D. Số trong tiêu đề là mIoU của riêng ảnh đó.
+
+@torch.inference_mode()
+def compare_model_predictions(results: dict, dataset: CamVidDataset, n_samples: int = 6) -> None:
+    """So sánh dự đoán của các thí nghiệm trên cùng tập ảnh cố định."""
+    selected = np.random.default_rng(SEED + 1).choice(len(dataset), n_samples, replace=False)
+    samples = [dataset[int(i)] for i in selected]
+    batch = torch.stack([s[0] for s in samples]).to(DEVICE)
+    fig, axes = plt.subplots(n_samples, 2 + len(results), figsize=(3 * (2 + len(results)), 2.2 * n_samples), squeeze=False)
+    for r, (image, mask, sid) in enumerate(samples):
+        axes[r, 0].imshow(denormalize(image)); axes[r, 0].set_title(dataset.names[sid], fontsize=8); axes[r, 0].axis('off')
+        plot_mask(axes[r, 1], mask, 'Nhãn thật')
+    rows = []
+    for col, (key, result) in enumerate(results.items(), start=2):
+        model = load_best_model(result['config'], result['checkpoint'])
+        with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=USE_AMP):
+            preds = model(batch).argmax(dim=1).cpu()
+        for r, ((_, mask, sid), pred) in enumerate(zip(samples, preds)):
+            score = metrics_from_confusion(confusion_matrix_pixels(mask, pred))['miou']
+            plot_mask(axes[r, col], pred, f'{key} | mIoU {score:.3f}')
+            rows.append({'index': sid, 'experiment': key, 'image_miou': score})
+        del model
+    fig.legend(handles=LEGEND, loc='lower center', ncol=6)
+    fig.tight_layout(rect=[0, 0.03, 1, 1])
+    finish_figure(fig, '08_shared_validation_predictions.png')
+    pd.DataFrame(rows).to_csv(OUTPUT_DIR / 'shared_validation_predictions.csv', index=False)
+
+
+compare_model_predictions(results, val_ds)
+
+
+# **Hướng dẫn đọc kết quả.** So sánh biên vật thể giữa **C** (có skip) và **D** (không skip): D thường cho vùng "nhòe", mất vật mảnh. So sánh **A** với **B**: augmentation thường làm dự đoán ổn định hơn trên ảnh khác điều kiện sáng. Chỉ dựa vào vài ảnh là *định tính* — hãy đối chiếu với bảng ở mục 7.1.
+
+
+# ## 8. Đánh giá cuối trên test và lưu kết quả (`08_final_test`)
+# ### 8.1. Test chính thức (233 ảnh)
+# Chỉ **sau khi đã chốt mô hình và checkpoint trên validation** mới chạy trên test — không dùng test để chọn lại mô hình.
+
+test_loader = make_loader(test_ds)
+test_metrics = test_model(best_model, test_loader)
+test_summary = pd.DataFrame([{'experiment': winner['config'].name, 'best_epoch': winner['summary']['best_epoch'],
+                              'test_images': len(test_ds), 'test_ce': test_metrics['ce_loss'],
+                              'test_pixel_accuracy': test_metrics['pixel_accuracy'],
+                              'test_miou': test_metrics['miou'], 'test_mdice': test_metrics['mdice'],
+                              'validation_miou': winner['summary']['val_miou'],
+                              'val_minus_test_miou': winner['summary']['val_miou'] - test_metrics['miou']}])
+display(test_summary.round(4))
+test_per_class = class_metrics_table(test_metrics)
+test_per_class['gt_fraction'] = test_per_class.gt_pixels / test_per_class.gt_pixels.sum()
+display(test_per_class.round(4))
+test_summary.to_csv(OUTPUT_DIR / 'test_summary.csv', index=False)
+test_per_class.to_csv(OUTPUT_DIR / 'test_per_class.csv', index=False)
+pd.DataFrame(test_metrics['confusion'], index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(OUTPUT_DIR / 'test_confusion.csv')
+
+n_valid_test = int(test_metrics['confusion'].sum())
+n_correct_test = int(np.trace(test_metrics['confusion']))
+n_ped_test = int(test_metrics['confusion'][PEDESTRIAN].sum())
+print(f"Test: {n_correct_test:,} / {n_valid_test:,} pixel hợp lệ dự đoán đúng "
+      f"({test_metrics['pixel_accuracy']:.2%}) | mIoU {test_metrics['miou']:.2%} | "
+      f"Pedestrian: {n_ped_test:,} pixel thật, IoU {test_metrics['class_iou'][PEDESTRIAN]:.2%}")
+
+# Pixel Accuracy so với mIoU và IoU từng lớp
+fig, ax = plt.subplots(figsize=(10, 4.5))
+ax.bar(CLASS_NAMES, test_per_class.iou, color=[PALETTE[i] * 0.9 for i in range(NUM_CLASSES)])
+ax.axhline(test_metrics['pixel_accuracy'], color='black', linestyle='--', label=f"Pixel Accuracy = {test_metrics['pixel_accuracy']:.1%}")
+ax.axhline(test_metrics['miou'], color='crimson', linestyle='--', label=f"mIoU = {test_metrics['miou']:.1%}")
+ax.set_ylim(0, 1); ax.set_ylabel('IoU'); ax.set_title('Test: IoU theo lớp so với Pixel Accuracy và mIoU')
+ax.tick_params(axis='x', rotation=35); ax.grid(axis='y', alpha=0.25); ax.legend()
+finish_figure(fig, '09_test_iou_vs_accuracy.png')
+plot_confusion_matrix(test_metrics['confusion'], '09_test_confusion.png', 'Test')
+
+
+# **Hướng dẫn đọc kết quả.**
+# - So `validation_miou` với `test_miou`: chênh lệch lớn là dấu hiệu validation (chỉ 101 ảnh) chưa đại diện hoặc mô hình chọn hơi "may mắn" trên validation.
+# - Biểu đồ cuối minh họa thông điệp của slide 7: **đường đứt đen (Pixel Accuracy) nằm cao hơn đường đỏ (mIoU)** vì mỗi pixel đóng góp như nhau cho Pixel Accuracy, còn mIoU cho **mỗi lớp trọng số bằng nhau**. Các cột thấp thường là Pole, SignSymbol, Pedestrian, Bicyclist, Fence — đúng những lớp chiếm rất ít pixel (cột `gt_fraction`).
+# - Nếu `gt_pixels` của một lớp nhỏ mà IoU = 0, mô hình gần như **không bao giờ dự đoán** lớp đó.
+
+
+# #### Ví dụ định tính trên test (giống hình minh họa slide 7)
+# Ba cột *Ảnh CamVid / Nhãn thật / Dự đoán* cho 3 ảnh test có nhiều người đi bộ/đi xe đạp nhất.
+
+test_df, test_preds = collect_predictions(best_model, test_ds)
+test_df.to_csv(OUTPUT_DIR / 'test_image_metrics.csv', index=False)
+top_people = test_df.sort_values('ped_bike_pixels', ascending=False).head(3)['index'].tolist()
+show_predictions(test_ds, test_preds, top_people, 'Test — ảnh có nhiều người đi bộ / đi xe đạp', '09_test_people_samples.png')
+
+
+# ### 8.2. Suy luận với ảnh mới (Inference)
+# `predict_image` nhận ảnh gốc ở **kích thước bất kỳ**, thu nhỏ về 96 × 128 cho mô hình, rồi **phóng logits** về kích thước ban đầu (bilinear trên *logits*, sau đó mới argmax) để mặt nạ khớp từng pixel với ảnh.
+
+@torch.inference_mode()
+def predict_image(model: nn.Module, image: Image.Image) -> np.ndarray:
+    """Trả mặt nạ mã lớp (uint8) ở đúng kích thước ảnh đầu vào."""
+    model.eval()
+    image = image.convert('RGB')
+    w, h = image.size
+    arr = np.asarray(image.resize((IMAGE_W, IMAGE_H), Image.BILINEAR))
+    x = (torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0 - MEAN) / STD
+    with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=USE_AMP):
+        logits = model(x.unsqueeze(0).to(DEVICE))
+    logits = F.interpolate(logits.float(), size=(h, w), mode='bilinear', align_corners=False)
+    return logits.argmax(dim=1).squeeze(0).cpu().numpy().astype(np.uint8)
+
+
+def show_inference(image: Image.Image, filename: str) -> np.ndarray:
+    prediction = predict_image(best_model, image)
+    rgb = np.asarray(image.convert('RGB')) / 255.0
+    assert prediction.shape == rgb.shape[:2]
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+    axes[0].imshow(rgb); axes[0].set_title('Ảnh gốc')
+    axes[1].imshow(prediction, cmap=MASK_CMAP, norm=MASK_NORM, interpolation='nearest'); axes[1].set_title('Mặt nạ dự đoán')
+    axes[2].imshow(0.65 * rgb + 0.35 * PALETTE[prediction]); axes[2].set_title('Chồng lên ảnh')
+    for ax in axes:
+        ax.axis('off')
+    fig.legend(handles=LEGEND[:NUM_CLASSES], loc='lower center', ncol=6)
+    fig.tight_layout(rect=[0, 0.07, 1, 1])
+    finish_figure(fig, filename)
+    return prediction
+
+
+# Ảnh test ở kích thước gốc 360 x 480 (mô hình chỉ nhìn bản thu nhỏ 96 x 128)
+example_path = CAMVID_DIR / 'test' / test_data['names'][int(top_people[0])]
+example_prediction = show_inference(Image.open(example_path), '10_inference_example.png')
+Image.fromarray(example_prediction).save(OUTPUT_DIR / 'inference_label_mask.png')
+print('Kích thước mặt nạ:', example_prediction.shape, '| các lớp được dự đoán:',
+      [CLASS_NAMES[i] for i in np.unique(example_prediction)])
+
+
+# **Thử với ảnh của riêng bạn (tuỳ chọn).** Đặt `UPLOAD_OWN_IMAGE = True` rồi chạy ô dưới, chọn một ảnh đường phố (JPG/PNG). Mô hình chỉ học từ ảnh CamVid (một thành phố, một camera) nên với ảnh khác góc nhìn/ánh sáng chất lượng sẽ giảm rõ — đây là hiện tượng **domain shift**.
+
+UPLOAD_OWN_IMAGE = False   # đổi thành True để tải ảnh lên
+
+if UPLOAD_OWN_IMAGE:
+    from google.colab import files
+    uploaded = files.upload()
+    for fname in uploaded:
+        show_inference(Image.open(fname), f'11_custom_{Path(fname).stem}.png')
+else:
+    print('Bỏ qua. Đặt UPLOAD_OWN_IMAGE = True nếu muốn thử ảnh riêng.')
+
+
+# ### 8.3. Đóng gói toàn bộ kết quả
+# Ô dưới sao chép checkpoint của mô hình thắng, lập danh sách file (`manifest.json`) và nén toàn bộ thư mục kết quả thành `.zip`. Hai tuỳ chọn: tải về máy và/hoặc copy sang Google Drive.
+
+DOWNLOAD_ZIP = True        # tải file .zip về máy
+SAVE_TO_DRIVE = False      # True: copy .zip vào Google Drive (sẽ hỏi quyền truy cập)
+
+shutil.copy2(winner['checkpoint'], OUTPUT_DIR / 'best_model.pt')
+manifest = sorted(str(p.relative_to(OUTPUT_DIR)) for p in OUTPUT_DIR.rglob('*') if p.is_file())
+(OUTPUT_DIR / 'manifest.json').write_text(json.dumps(manifest + ['manifest.json'], indent=2), encoding='utf-8')
+zip_path = Path(shutil.make_archive(str(OUTPUT_DIR), 'zip', root_dir=OUTPUT_DIR))
+print('Checkpoint đã chọn :', OUTPUT_DIR / 'best_model.pt')
+print('File nén kết quả   :', zip_path)
+print('Dung lượng (MiB)   :', round(zip_path.stat().st_size / 2 ** 20, 2))
+print('Số file kết quả    :', len(manifest) + 1)
+
+try:
+    if SAVE_TO_DRIVE:
+        from google.colab import drive
+        drive.mount('/content/drive')
+        dest = Path('/content/drive/MyDrive') / zip_path.name
+        shutil.copy2(zip_path, dest)
+        print('Đã lưu vào Google Drive:', dest)
+    if DOWNLOAD_ZIP:
+        from google.colab import files
+        files.download(str(zip_path))
+except ImportError:
+    print('Không chạy trong Colab: bỏ qua bước tải về / Drive.')
+
+
+# ## 9. Tổng kết và câu hỏi thảo luận
+# Sau khi chạy xong, hãy dùng các bảng và hình đã tạo để trả lời (bám theo slide):
+#
+# 1. **Dữ liệu:** Lớp nào chiếm nhiều pixel nhất, lớp nào ít nhất? Baseline "luôn đoán lớp phổ biến nhất" đạt Pixel Accuracy và mIoU bao nhiêu?
+# 2. **Khớp ảnh – nhãn:** Vì sao khi lật ảnh phải lật cả mặt nạ, và vì sao mặt nạ phải resize bằng *nearest*? (ví dụ trung bình mã 0 và 8 → mã 4)
+# 3. **Kiến trúc:** Nếu bỏ skip connection (D so với C), chất lượng biên vật thể và IoU các lớp mảnh (Pole, SignSymbol) thay đổi thế nào? Sau 3 lần pooling lưới chỉ còn 12 × 16 — điều này gây hại gì?
+# 4. **Loss:** Dice có cải thiện IoU của Pedestrian/Bicyclist so với chỉ dùng CE không? Vì sao Dice ít bị lớp lớn lấn át hơn CE?
+# 5. **Độ đo:** Giải thích vì sao Pixel Accuracy (~80 %) cao hơn nhiều so với mIoU. Mô hình có bỏ sót hoàn toàn lớp nào không?
+# 6. **Phân tích lỗi:** Lỗi tập trung ở biên vật thể, ở lớp nhỏ, hay ở ảnh có điều kiện ánh sáng đặc biệt?
+# 7. **Semantic vs Instance:** Nếu hai người đi bộ đứng sát nhau, đếm số vùng đỏ có cho biết số người không? (gợi ý: phân đoạn thực thể)
+#
+# **Hướng cải thiện để thử (không bắt buộc):**
+# - Tăng `NUM_EPOCHS`, `BASE_CHANNELS` (32) hoặc kích thước ảnh (ví dụ 192 × 256) để giữ vật nhỏ;
+# - Thêm **trọng số lớp** (class weights) cho `cross_entropy` hoặc tăng trọng số Dice;
+# - Thêm augmentation (co giãn/cắt ngẫu nhiên);
+# - Dùng encoder **tiền huấn luyện** (ví dụ ResNet18 từ `torchvision`) thay cho encoder học từ đầu;
+# - Chạy nhiều seed rồi báo cáo trung bình ± độ lệch chuẩn để biết chênh lệch nào là thật.
+#
+# *Nguồn dữ liệu: CamVid (Brostow et al.), bản 11 lớp trong kho SegNet-Tutorial của Alex Kendall.*
